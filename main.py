@@ -535,6 +535,7 @@ class Game:
         self.clock = pygame.time.Clock()
         self.delta_time = 1
         self.font = pygame.font.SysFont('arial', 48, bold=True)
+        self.hud_font = pygame.font.SysFont('arial', 36, bold=True)
         self.big_font = pygame.font.SysFont('arial', 100, bold=True)
         self.wave = 1
         self.new_game()
@@ -623,23 +624,18 @@ class Game:
         pygame.draw.rect(self.screen, (10, 10, 10), (0, HEIGHT - 80, WIDTH, 80))
 
         health_col = 'red' if self.player.health < 30 else ('yellow' if self.player.health < 60 else 'lime')
-        self.screen.blit(self.font.render(f'HP: {max(0, int(self.player.health))}', True, health_col), (20, HEIGHT - 68))
+        self._draw_hud_text(f'HP: {max(0, int(self.player.health))}', health_col, 'left')
+        self._draw_hud_text(f'KILLS: {self.player.kills} | WAVE: {self.wave}', 'white', 'center')
 
-        kills_txt = self.font.render(f'KILLS: {self.player.kills} | WAVE: {self.wave}', True, 'white')
-        self.screen.blit(kills_txt, (HALF_WIDTH - kills_txt.get_width() // 2, HEIGHT - 68))
-
+        # Weapon and ammo share the right side, with the reload bar along the bottom edge
         if self.player.reloading:
-            pct = self.player.reload_timer / self.player.reload_duration
-            bar_w = int(200 * pct)
-            pygame.draw.rect(self.screen, (60, 60, 60), (WIDTH - 220, HEIGHT - 55, 200, 20))
-            pygame.draw.rect(self.screen, 'yellow', (WIDTH - 220, HEIGHT - 55, bar_w, 20))
-            self.screen.blit(self.font.render('RELOADING', True, 'yellow'), (WIDTH - 220, HEIGHT - 68))
+            bar_w = int(200 * self.player.reload_timer / self.player.reload_duration)
+            pygame.draw.rect(self.screen, (60, 60, 60), (WIDTH - 220, HEIGHT - 16, 200, 8))
+            pygame.draw.rect(self.screen, 'yellow', (WIDTH - 220, HEIGHT - 16, bar_w, 8))
+            self._draw_hud_text('RELOADING', 'yellow', 'right')
         else:
             ammo_col = 'red' if self.player.ammo == 0 else 'white'
-            self.screen.blit(self.font.render(f'AMMO: {self.player.ammo}', True, ammo_col), (WIDTH - 220, HEIGHT - 68))
-
-        # Weapon name
-        self.screen.blit(self.font.render(self.player.current_weapon.name, True, 'white'), (WIDTH - 450, HEIGHT - 68))
+            self._draw_hud_text(f'{self.player.current_weapon.name}: {self.player.ammo}', ammo_col, 'right')
 
         # 9. Overlay messages
         alive = sum(1 for e in self.enemies if e.alive)
@@ -649,6 +645,17 @@ class Game:
             self._draw_centered_message(f'WAVE {self.wave} CLEAR!', 'lime', 'Press R for next wave')
 
         pygame.display.flip()
+
+    def _draw_hud_text(self, text, color, align):
+        surf = self.hud_font.render(text, True, color)
+        rect = surf.get_rect(centery=HEIGHT - 44)
+        if align == 'left':
+            rect.left = 20
+        elif align == 'right':
+            rect.right = WIDTH - 20
+        else:
+            rect.centerx = HALF_WIDTH
+        self.screen.blit(surf, rect)
 
     def _draw_centered_message(self, title, color, subtitle):
         dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
