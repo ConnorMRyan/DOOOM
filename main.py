@@ -601,7 +601,7 @@ class Game:
 
         # 4. Hit detection — uses raycasting result from step 2 and screen_x from step 3
         if self.player.shot:
-            for enemy in self.enemies:
+            for enemy in sorted(self.enemies, key=lambda e: e.dist):
                 if enemy.check_hit():
                     break
             self.player.shot = False

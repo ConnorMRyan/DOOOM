@@ -1,5 +1,7 @@
 # DOOOM
 
+[![Tests](https://github.com/ConnorMRyan/DOOOM/actions/workflows/tests.yml/badge.svg)](https://github.com/ConnorMRyan/DOOOM/actions/workflows/tests.yml)
+
 A small first-person shooter in the style of early 90s games, written in Python with [pygame](https://www.pygame.org/). There are no image files or 3D libraries: the walls are drawn by raycasting, and every texture, enemy and gun is generated in code.
 
 ![A brick corridor with enemies ahead](docs/screenshot.png)
@@ -29,4 +31,10 @@ Clear each wave of enemies to reach a bigger one. A faster enemy, the Stalker, a
 
 ```
 uv run python platformer_1d.py
+```
+
+## Test it
+
+```
+uv run python -m unittest
 ```
