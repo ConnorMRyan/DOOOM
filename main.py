@@ -1,5 +1,12 @@
-import pygame
+import json
 import math
+import random
+from pathlib import Path
+
+import pygame
+
+from maps import LEVELS
+from sounds import Speaker
 
 # Settings
 RES = WIDTH, HEIGHT = 1200, 800
@@ -7,14 +14,13 @@ HALF_WIDTH = WIDTH // 2
 HALF_HEIGHT = HEIGHT // 2
 FPS = 60
 
-PLAYER_POS = 1.5, 5
 PLAYER_ANGLE = 0
 PLAYER_SPEED = 0.004
+PLAYER_RADIUS = 0.2
 PLAYER_ROT_SPEED = 0.002
-MOUSE_SENSITIVITY = 0.0003
-MOUSE_MAX_REL = 40
-MOUSE_BORDER_LEFT = 100
-MOUSE_BORDER_RIGHT = WIDTH - MOUSE_BORDER_LEFT
+MOUSE_SENSITIVITY = 0.005
+# A slow frame counts as this long at most, so nobody can jump through a wall
+MAX_FRAME_MS = 50
 
 FOV = math.pi / 3
 HALF_FOV = FOV / 2
@@ -27,59 +33,95 @@ SCALE = WIDTH // NUM_RAYS
 
 TEXTURE_SIZE = 256
 
-_ = False
-MAP = [
-    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-    [1, _, _, _, _, _, _, _, _, _, _, _, _, _, 1],
-    [1, _, _, 1, 1, 1, 1, _, _, 1, 1, 1, 1, _, 1],
-    [1, _, _, 1, _, _, 1, _, _, 1, _, _, 1, _, 1],
-    [1, _, _, 1, _, _, 1, _, _, 1, _, _, 1, _, 1],
-    [1, _, _, _, _, _, _, _, _, _, _, _, _, _, 1],
-    [1, _, _, _, 1, 1, _, _, _, 1, 1, _, _, _, 1],
-    [1, _, _, _, 1, 1, _, _, _, 1, 1, _, _, _, 1],
-    [1, _, _, _, _, _, _, _, _, _, _, _, _, _, 1],
-    [1, _, _, 1, 1, 1, 1, _, _, 1, 1, 1, 1, _, 1],
-    [1, _, _, 1, _, _, 1, _, _, 1, _, _, 1, _, 1],
-    [1, _, _, 1, _, _, 1, _, _, 1, _, _, 1, _, 1],
-    [1, _, _, _, _, _, _, _, _, _, _, _, _, _, 1],
-    [1, _, _, _, _, _, _, _, _, _, _, _, _, _, 1],
-    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-]
+MINIMAP_CELL = 10
+MAP_SIZE = len(LEVELS[0]['rows'])
+SPAWN_DISTANCE = 4
+SCORE_FILE = Path.home() / '.dooom.json'
+
+
+def load_best():
+    try:
+        return int(json.loads(SCORE_FILE.read_text())['best'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def save_best(kills):
+    try:
+        SCORE_FILE.write_text(json.dumps({'best': kills}))
+    except OSError:
+        pass  # The game is still playable without a saved score
+
+
+def wrap(angle):
+    """The same angle, from -pi to pi."""
+    return (angle + math.pi) % math.tau - math.pi
 
 
 class Player:
     def __init__(self, game):
         self.game = game
-        self.x, self.y = PLAYER_POS
+        self.x, self.y = game.map.start
         self.angle = PLAYER_ANGLE
         self.shot = False
         self.health = 100
         self.game_over = False
         self.kills = 0
-        self.ammo = 30
-        self.max_ammo = 30
         self.reloading = False
         self.reload_timer = 0
-        self.reload_duration = 1500
         self.damage_flash_timer = 0
         self.damage_flash_duration = 200
         self.weapon_index = 0
+        self.hurt_from = 0  # Direction on the map that the last hit came from
+        self.walked = 0
 
     @property
     def current_weapon(self):
         return self.game.weapons[self.weapon_index]
 
-    def take_damage(self, amount):
+    @property
+    def ammo(self):
+        return self.current_weapon.ammo
+
+    def take_damage(self, amount, source=None):
         if not self.game_over:
+            # Bites land on every frame, so only make a noise when the last one has faded
+            if self.damage_flash_timer < 20:
+                self.game.play('hurt', source)
             self.health = max(0, self.health - amount)
             self.damage_flash_timer = self.damage_flash_duration
+            if source:
+                self.hurt_from = math.atan2(source[1] - self.y, source[0] - self.x)
             if self.health <= 0:
                 self.game_over = True
+                self.game.play('dead')
 
     def start_reload(self):
-        if not self.reloading and self.ammo < self.max_ammo and not self.game_over:
+        weapon = self.current_weapon
+        if not self.reloading and weapon.ammo < weapon.magazine and weapon.spare > 0 and not self.game_over:
             self.reloading = True
             self.reload_timer = 0
+            self.game.play('reload')
+
+    def swap(self, index):
+        """Changes guns, unless one is still firing. Putting a gun away cancels its reload."""
+        if index != self.weapon_index and not self.current_weapon.firing:
+            self.weapon_index = index
+            self.reloading = False
+
+    def shoot(self):
+        weapon = self.current_weapon
+        if self.game_over or self.reloading or weapon.firing:
+            return
+        if weapon.ammo > 0:
+            self.shot = True
+            weapon.ammo -= 1
+            weapon.start_firing()
+            self.game.play(weapon.name.lower())
+        elif weapon.spare > 0:
+            self.start_reload()
+        else:
+            self.swap(0)
 
     def update(self):
         if not self.game_over:
@@ -89,18 +131,14 @@ class Player:
             self.damage_flash_timer -= self.game.delta_time
         if self.reloading:
             self.reload_timer += self.game.delta_time
-            if self.reload_timer >= self.reload_duration:
-                self.ammo = self.max_ammo
+            if self.reload_timer >= self.current_weapon.reload_duration:
+                self.current_weapon.load()
                 self.reloading = False
                 self.reload_timer = 0
 
     def mouse_control(self):
-        mx, _ = pygame.mouse.get_pos()
-        if mx < MOUSE_BORDER_LEFT or mx > MOUSE_BORDER_RIGHT:
-            pygame.mouse.set_pos([HALF_WIDTH, HALF_HEIGHT])
-        rel = pygame.mouse.get_rel()[0]
-        rel = max(-MOUSE_MAX_REL, min(MOUSE_MAX_REL, rel))
-        self.angle += rel * MOUSE_SENSITIVITY * self.game.delta_time
+        # The mouse is already measured in distance moved, so the length of the frame doesn't matter
+        self.angle += pygame.mouse.get_rel()[0] * MOUSE_SENSITIVITY
 
     def movement(self):
         sin_a = math.sin(self.angle)
@@ -126,13 +164,22 @@ class Player:
         if keys[pygame.K_RIGHT]:
             self.angle += PLAYER_ROT_SPEED * self.game.delta_time
 
+        # Moving diagonally is no faster than moving straight
+        length = math.hypot(dx, dy)
+        if length > speed:
+            dx, dy = dx * speed / length, dy * speed / length
+        x, y = self.pos
         self.check_wall_collision(dx, dy)
         self.angle %= math.tau
+        self.walked += math.hypot(self.x - x, self.y - y)
+        if self.walked > 1.3:
+            self.walked = 0
+            self.game.play('step')
 
     def check_wall_collision(self, dx, dy):
-        if not self.game.map.world_map.get((int(self.x + dx), int(self.y))):
+        if not self.game.map.blocked(self.x + dx, self.y, PLAYER_RADIUS):
             self.x += dx
-        if not self.game.map.world_map.get((int(self.x), int(self.y + dy))):
+        if not self.game.map.blocked(self.x, self.y + dy, PLAYER_RADIUS):
             self.y += dy
 
     @property
@@ -145,17 +192,24 @@ class Player:
 
 
 class Map:
-    def __init__(self, game):
+    def __init__(self, game, wave=1):
         self.game = game
-        self.mini_map = MAP
+        level = LEVELS[(wave - 1) % len(LEVELS)]
+        self.mini_map = level['rows']
+        self.start = level['start']
+        self.brick = level['brick']
         self.world_map = {}
+        self.open = []
         self.get_map()
         self.wall_texture = self.generate_texture()
+        self.picture = self.draw_picture()
+        self.steps_from = None
+        self.steps = {}
 
     def generate_texture(self):
         # Generate a brick-like texture
         texture = pygame.Surface((TEXTURE_SIZE, TEXTURE_SIZE))
-        texture.fill((100, 30, 20))  # Base brick color
+        texture.fill(self.brick)
         # Draw bricks
         brick_h = TEXTURE_SIZE // 8
         brick_w = TEXTURE_SIZE // 4
@@ -167,23 +221,67 @@ class Map:
         
         # Add some noise/detail
         for _ in range(1000):
-            rx, ry = math.floor(pygame.time.get_ticks() % TEXTURE_SIZE), math.floor((pygame.time.get_ticks() * 1.5) % TEXTURE_SIZE)
-            # Use pseudo random based on position for stability? 
-            # Actually just use random for simple texture generation
-            import random
             rx = random.randint(0, TEXTURE_SIZE - 1)
             ry = random.randint(0, TEXTURE_SIZE - 1)
-            color = texture.get_at((rx, ry))
-            c = max(0, min(255, color[0] + random.randint(-20, 20)))
-            texture.set_at((rx, ry), (c, c // 3, c // 4))
-            
+            light = random.uniform(0.8, 1.2)
+            texture.set_at((rx, ry), [min(255, int(c * light)) for c in texture.get_at((rx, ry))[:3]])
+
         return texture
 
     def get_map(self):
         for j, row in enumerate(self.mini_map):
             for i, value in enumerate(row):
-                if value:
-                    self.world_map[(i, j)] = value
+                if value == '#':
+                    self.world_map[(i, j)] = True
+                else:
+                    self.open.append((i, j))
+
+    def draw_picture(self):
+        picture = pygame.Surface((MAP_SIZE * MINIMAP_CELL, MAP_SIZE * MINIMAP_CELL), pygame.SRCALPHA)
+        picture.fill((0, 0, 0, 150))
+        for x, y in self.world_map:
+            picture.fill((255, 255, 255, 110), (x * MINIMAP_CELL, y * MINIMAP_CELL, MINIMAP_CELL, MINIMAP_CELL))
+        return picture
+
+    def blocked(self, x, y, radius):
+        """Whether a body this wide would touch a wall here."""
+        return any((int(x + i), int(y + j)) in self.world_map for i in (-radius, radius) for j in (-radius, radius))
+
+    def clear(self, start, end, radius):
+        """Whether a body this wide can walk straight from one spot to another."""
+        (x1, y1), (x2, y2) = start, end
+        steps = math.ceil(math.hypot(x2 - x1, y2 - y1) / 0.1)
+        return not any(self.blocked(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, radius)
+                       for i in range(1, steps + 1))
+
+    def distances(self, target):
+        """Steps from every open square to the target's square, by breadth-first search."""
+        if target != self.steps_from:
+            self.steps_from = target
+            self.steps = {target: 0}
+            queue = [target]
+            for x, y in queue:
+                for spot in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                    if spot not in self.steps and spot not in self.world_map:
+                        self.steps[spot] = self.steps[x, y] + 1
+                        queue.append(spot)
+        return self.steps
+
+    def waypoint(self, start, target, radius):
+        """Where to head next: straight for the target if the way is clear, or else as far along the route
+        as a straight line goes."""
+        if self.clear(start, target, radius):
+            return target
+        steps = self.distances((int(target[0]), int(target[1])))
+        x, y = int(start[0]), int(start[1])
+        best = (x + 0.5, y + 0.5)
+        while steps.get((x, y), 0) > 0:
+            x, y = next(spot for spot in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
+                        if steps.get(spot) == steps[x, y] - 1)
+            if not self.clear(start, (x + 0.5, y + 0.5), radius):
+                break
+            best = (x + 0.5, y + 0.5)
+        return best
 
 
 class Raycasting:
@@ -246,28 +344,33 @@ class Raycasting:
 
             proj_height = SCREEN_DIST / (depth + 0.0001)
             
-            # Wall texturing
+            # Wall texturing. Up close, most of the strip is off the screen, so only scale the part that shows
+            height = min(HEIGHT, max(1, int(proj_height)))
+            shown = max(1, min(TEXTURE_SIZE, math.ceil(TEXTURE_SIZE * height / max(1, proj_height))))
             wall_column = self.game.map.wall_texture.subsurface(
-                offset * (TEXTURE_SIZE - 1), 0, 1, TEXTURE_SIZE
+                offset * (TEXTURE_SIZE - 1), (TEXTURE_SIZE - shown) // 2, 1, shown
             )
-            wall_column = pygame.transform.scale(wall_column, (SCALE, int(proj_height)))
-            
+            wall_column = pygame.transform.scale(wall_column, (SCALE, height))
+
             # Shading
             brightness = min(255, 255 / (1 + depth * 0.5))
             if depth_vert < depth_hor:
                 brightness *= 0.7
-            
-            shade_surf = pygame.Surface((SCALE, int(proj_height)))
-            shade_surf.fill((brightness, brightness, brightness))
-            wall_column.blit(shade_surf, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+            wall_column.fill((brightness, brightness, brightness), special_flags=pygame.BLEND_RGB_MULT)
 
-            self.game.screen.blit(wall_column, (ray * SCALE, HALF_HEIGHT - proj_height // 2))
-            
+            self.game.screen.blit(wall_column, (ray * SCALE, HALF_HEIGHT - height // 2))
+
             self.ray_casting_result.append((depth, proj_height, None, ray))
             ray_angle += DELTA_ANGLE
 
+    def open_line(self, start, end):
+        """Whether there is no wall between two spots."""
+        return self.game.map.clear(start, end, 0)
+
 
 class SpriteObject:
+    ready = False  # Whether it's about to attack
+
     def __init__(self, game, pos=(10.5, 3.5), scale=0.7, shift=0.27, color_variant='r'):
         self.game = game
         self.player = game.player
@@ -290,13 +393,19 @@ class SpriteObject:
         self.speed = 0.001
         self.hit_flash = 0
         self.damage_indicators = []
+        self.radius = scale * self.IMAGE_RATIO / 2
+        self.growl_timer = random.uniform(1000, 7000)
+        self.target = None
+        self.plan_timer = 0
 
     def _make_image(self):
         # 16×20 pixel-art demon, each art pixel is 10 screen pixels → 160×200 surface
         psize = 10
-        main_c = (192, 44, 16, 255) if self.color_variant == 'r' else (16, 120, 192, 255)
-        shadow_c = (110, 16, 5, 255) if self.color_variant == 'r' else (5, 40, 110, 255)
-        highlight_c = (245, 95, 44, 255) if self.color_variant == 'r' else (44, 160, 245, 255)
+        main_c, shadow_c, highlight_c = {
+            'r': ((192, 44, 16, 255), (110, 16, 5, 255), (245, 95, 44, 255)),
+            'b': ((16, 120, 192, 255), (5, 40, 110, 255), (44, 160, 245, 255)),
+            'g': ((70, 140, 40, 255), (30, 70, 15, 255), (130, 200, 80, 255)),
+        }[self.color_variant]
         palette = {
             ' ': None,
             'k': ( 15,   5,   0, 255),  # near-black outline
@@ -310,6 +419,8 @@ class SpriteObject:
             'W': (255, 248, 224, 255),  # tooth white
             'w': (180, 170, 150, 255),  # tooth shadow
             'C': (218, 192, 150, 255),  # claw / bone ivory
+            'o': (255, 130,   0, 255),  # fire
+            'O': (255, 225, 110, 255),  # bright fire
         }
         art = [
             "    kkkkkkkkk   ",  # 0  head top
@@ -333,6 +444,9 @@ class SpriteObject:
             " kCCrmmmmmmrCCk ",  # 18 arms / claws
             "kCCCrmmmmmmrCCCk",  # 19 claw tips
         ]
+        if self.color_variant == 'g':
+            # The spitter's mouth is open, with a fire inside
+            art[9:12] = [" krmmmkkkkkmmmrk", " krmmkoOOOokmmrk", " krmmmkoOokmmmrk"]
         art_w, art_h = len(art[0]), len(art)  # 16, 20
         surf = pygame.Surface((art_w * psize, art_h * psize), pygame.SRCALPHA)
         for row, line in enumerate(art):
@@ -347,27 +461,46 @@ class SpriteObject:
         if self.hit_flash > 0:
             self.hit_flash -= 1
         if self.alive and not self.player.game_over:
-            dx = self.player.x - self.x
-            dy = self.player.y - self.y
-            dist = math.hypot(dx, dy)
-            if dist > self.attack_dist:
-                angle = math.atan2(dy, dx)
-                # Avoid walls
-                next_x = self.x + math.cos(angle) * self.speed * self.game.delta_time
-                next_y = self.y + math.sin(angle) * self.speed * self.game.delta_time
-                if (int(next_x), int(self.y)) not in self.game.map.world_map:
-                    self.x = next_x
-                if (int(self.x), int(next_y)) not in self.game.map.world_map:
-                    self.y = next_y
-            else:
-                self.player.take_damage(self.damage_per_sec * self.game.delta_time / 1000)
-        
+            self.growl_timer -= self.game.delta_time
+            if self.growl_timer <= 0:
+                self.growl_timer = random.uniform(4000, 10000)
+                self.game.play('growl', (self.x, self.y))
+            self.act(math.hypot(self.player.x - self.x, self.player.y - self.y))
+
         # Update damage indicators
         for ind in self.damage_indicators[:]:
             ind['timer'] -= self.game.delta_time
             ind['y'] -= 0.05 * self.game.delta_time
             if ind['timer'] <= 0:
                 self.damage_indicators.remove(ind)
+
+    def act(self, dist):
+        if dist <= self.attack_dist and self.sees_player():
+            self.player.take_damage(self.damage_per_sec * self.game.delta_time / 1000, (self.x, self.y))
+        else:
+            self.chase()
+
+    def sees_player(self):
+        return self.game.raycasting.open_line((self.x, self.y), self.player.pos)
+
+    def chase(self):
+        # Finding the way takes a while, so plan a few times a second instead of on every frame
+        self.plan_timer -= self.game.delta_time
+        if self.target is None or self.plan_timer <= 0:
+            self.plan_timer = 150
+            self.target = self.game.map.waypoint((self.x, self.y), self.player.pos, self.radius)
+        dx, dy = self.target[0] - self.x, self.target[1] - self.y
+        left = math.hypot(dx, dy)
+        if left < 0.05:
+            self.plan_timer = 0
+        pace = min(self.speed * self.game.delta_time, left) / (left or 1)
+        self.walk(dx * pace, dy * pace)
+
+    def walk(self, dx, dy):
+        if not self.game.map.blocked(self.x + dx, self.y, self.radius):
+            self.x += dx
+        if not self.game.map.blocked(self.x, self.y + dy, self.radius):
+            self.y += dy
 
     def get_sprite_projection(self):
         proj = SCREEN_DIST / self.norm_dist * self.SPRITE_SCALE
@@ -379,6 +512,10 @@ class SpriteObject:
             overlay = pygame.Surface(img.get_size(), pygame.SRCALPHA)
             overlay.fill((255, 80, 80, 160))
             img.blit(overlay, (0, 0))
+
+        elif self.ready:
+            img = img.copy()
+            img.fill((70, 70, 40, 0), special_flags=pygame.BLEND_RGBA_ADD)
 
         scaled = pygame.transform.scale(img, (int(proj_w), int(proj_h)))
         self.sprite_half_width = proj_w // 2
@@ -395,9 +532,7 @@ class SpriteObject:
         dx = self.x - self.player.x
         dy = self.y - self.player.y
         self.theta = math.atan2(dy, dx)
-        delta = self.theta - self.player.angle
-        if (dx > 0 and self.player.angle > math.pi) or (dx < 0 and dy < 0):
-            delta += math.tau
+        delta = wrap(self.theta - self.player.angle)
         delta_rays = delta / DELTA_ANGLE
         self.screen_x = (HALF_WIDTH // SCALE + delta_rays) * SCALE
         self.dist = math.hypot(dx, dy)
@@ -414,22 +549,19 @@ class SpriteObject:
                 self.game.screen.blit(txt, (self.screen_x - txt.get_width() // 2, 
                                             HALF_HEIGHT - self.sprite_half_width + ind['y']))
 
-    def check_hit(self):
-        """Call after get_sprite(). Returns True if this enemy was hit."""
-        if not self.alive:
+    def check_hit(self, offset=0):
+        """Call after get_sprite(). Returns True if a pellet this far from the crosshair hit this enemy."""
+        if not self.alive or self.norm_dist <= 0:
             return False
-        in_crosshair = HALF_WIDTH - self.sprite_half_width < self.screen_x < HALF_WIDTH + self.sprite_half_width
-        if not in_crosshair:
+        aim = HALF_WIDTH + offset / DELTA_ANGLE * SCALE
+        half_width = SCREEN_DIST / self.norm_dist * self.SPRITE_SCALE * self.IMAGE_RATIO / 2
+        if not aim - half_width < self.screen_x < aim + half_width:
             return False
         ray_idx = max(0, min(NUM_RAYS - 1, int(self.screen_x // SCALE)))
-        if ray_idx >= len(self.game.raycasting.ray_casting_result):
+        if self.norm_dist >= self.game.raycasting.ray_casting_result[ray_idx][0]:
             return False
-        wall_depth = self.game.raycasting.ray_casting_result[ray_idx][0]
-        if self.norm_dist >= wall_depth:
-            return False
-        self.health -= self.game.player.current_weapon.damage
+        self.health -= 1
         self.hit_flash = 6
-        self.damage_indicators.append({'val': self.game.player.current_weapon.damage, 'timer': 500, 'y': 0})
         if self.health <= 0:
             self.alive = False
             self.player.kills += 1
@@ -461,9 +593,11 @@ class Pickup(SpriteObject):
                 if self.type == 'health' and self.player.health < 100:
                     self.player.health = min(100, self.player.health + 25)
                     self.alive = False
-                elif self.type == 'ammo' and self.player.ammo < self.player.max_ammo:
-                    self.player.ammo = min(self.player.max_ammo, self.player.ammo + 10)
+                    self.game.play('pickup')
+                elif self.type == 'ammo':
+                    self.game.weapons[1].spare += SHELLS_IN_BOX
                     self.alive = False
+                    self.game.play('pickup')
 
 
 class Stalker(SpriteObject):
@@ -474,16 +608,82 @@ class Stalker(SpriteObject):
         self.damage_per_sec = 20
 
 
+class Spitter(SpriteObject):
+    """Keeps its distance and throws fireballs. It glows for the last half second before each one."""
+    SPIT_MS = 2400
+    GLOW_MS = 500
+    RANGE = 8
+
+    def __init__(self, game, pos=(10.5, 3.5)):
+        super().__init__(game, pos, scale=0.65, shift=0.3, color_variant='g')
+        self.health = 2
+        self.speed = 0.0008
+        self.charge = 0
+
+    @property
+    def ready(self):
+        return self.charge > self.SPIT_MS - self.GLOW_MS
+
+    def act(self, dist):
+        seen = self.sees_player()
+        self.charge = self.charge + self.game.delta_time if seen and dist < self.RANGE else 0
+        if self.charge >= self.SPIT_MS:
+            self.charge = 0
+            self.game.fireballs.append(Fireball(self.game, (self.x, self.y)))
+            self.game.play('spit', (self.x, self.y))
+        if not (seen and dist < 4):
+            self.chase()
+
+
+class Fireball(SpriteObject):
+    SPEED = 0.0032
+    DAMAGE = 12
+
+    def __init__(self, game, pos):
+        super().__init__(game, pos, scale=0.25, shift=0.3)
+        self.image = pygame.Surface((64, 64), pygame.SRCALPHA)
+        for color, radius in (((255, 90, 0), 32), ((255, 180, 30), 22), ((255, 255, 210), 12)):
+            pygame.draw.circle(self.image, color, (32, 32), radius)
+        self.IMAGE_RATIO = 1
+        self.heading = math.atan2(self.player.y - self.y, self.player.x - self.x)
+
+    def update(self):
+        dx, dy = math.cos(self.heading), math.sin(self.heading)
+        self.x += dx * self.SPEED * self.game.delta_time
+        self.y += dy * self.SPEED * self.game.delta_time
+        if math.hypot(self.player.x - self.x, self.player.y - self.y) < 0.35:
+            self.player.take_damage(self.DAMAGE, (self.x - dx, self.y - dy))
+            self.alive = False
+        elif (int(self.x), int(self.y)) in self.game.map.world_map:
+            self.alive = False
+
+
+SHELLS_IN_BOX = 8
+
+
 class Weapon:
-    def __init__(self, game, damage=1, anim_speed=80, name='Pistol'):
+    def __init__(self, game, name='Pistol', anim_speed=80, magazine=12, spare=math.inf, reload_duration=1000, pellets=(0,)):
         self.game = game
-        self.damage = damage
-        self.anim_speed = anim_speed
         self.name = name
+        self.anim_speed = anim_speed
+        self.magazine = self.ammo = magazine
+        self.spare = spare
+        self.reload_duration = reload_duration
+        self.pellets = pellets  # How far each pellet flies from the crosshair, in radians
         self.frames = self._make_frames()
         first = self.frames[0]
         self.pos = (HALF_WIDTH - first.get_width() // 2, HEIGHT - first.get_height())
-        self.reloading = False
+        self.firing = False
+        self.frame_idx = 0
+        self.anim_timer = 0
+
+    def load(self):
+        taken = min(self.magazine - self.ammo, self.spare)
+        self.ammo += taken
+        self.spare -= taken
+
+    def start_firing(self):
+        self.firing = True
         self.frame_idx = 0
         self.anim_timer = 0
 
@@ -513,13 +713,13 @@ class Weapon:
         return frames
 
     def animate(self):
-        if self.reloading:
+        if self.firing:
             self.anim_timer += self.game.delta_time
             if self.anim_timer > self.anim_speed:
                 self.anim_timer = 0
                 self.frame_idx += 1
                 if self.frame_idx >= len(self.frames):
-                    self.reloading = False
+                    self.firing = False
                     self.frame_idx = 0
 
     def draw(self):
@@ -530,8 +730,14 @@ class Weapon:
 class Game:
     def __init__(self):
         pygame.init()
-        pygame.mouse.set_visible(False)
         self.screen = pygame.display.set_mode(RES)
+        pygame.display.set_caption('DOOOM')
+        # Hiding and holding the mouse lets it turn forever without hitting the edge of the screen
+        pygame.mouse.set_visible(False)
+        pygame.event.set_grab(True)
+        pygame.mouse.get_rel()
+        self.speaker = Speaker()
+        self.best = load_best()
         self.clock = pygame.time.Clock()
         self.delta_time = 1
         self.font = pygame.font.SysFont('arial', 48, bold=True)
@@ -541,49 +747,88 @@ class Game:
         self.new_game()
 
     def new_game(self):
-        self.map = Map(self)
+        self.map = Map(self, self.wave)
+        self.record = False
         self.player = Player(self)
         self.raycasting = Raycasting(self)
         self.weapons = [
-            Weapon(self, damage=1, anim_speed=80, name='Pistol'),
-            Weapon(self, damage=3, anim_speed=150, name='Shotgun')
+            Weapon(self, name='Pistol'),
+            Weapon(self, name='Shotgun', anim_speed=150, magazine=6, spare=12, reload_duration=1500,
+                   pellets=(-0.12, -0.08, -0.04, 0, 0.04, 0.08, 0.12)),
         ]
         self.start_wave()
 
     def start_wave(self):
-        self.enemies = []
-        import random
-        # Spawn enemies in empty spots
-        empty_spots = []
-        for y, row in enumerate(MAP):
-            for x, val in enumerate(row):
-                if not val and (x, y) != (int(PLAYER_POS[0]), int(PLAYER_POS[1])):
-                    empty_spots.append((x + 0.5, y + 0.5))
-        
-        num_enemies = 4 + self.wave * 2
-        spawn_spots = random.sample(empty_spots, min(len(empty_spots), num_enemies))
-        for i, spot in enumerate(spawn_spots):
-            if self.wave > 1 and i % 3 == 0:
-                self.enemies.append(Stalker(self, pos=spot))
-            else:
-                self.enemies.append(SpriteObject(self, pos=spot))
-        
-        self.pickups = [
-            Pickup(self, type='health', pos=random.choice(empty_spots)),
-            Pickup(self, type='ammo', pos=random.choice(empty_spots)),
-        ]
-        if self.wave % 2 == 0:
-             self.pickups.append(Pickup(self, type='health', pos=random.choice(empty_spots)))
-             self.pickups.append(Pickup(self, type='ammo', pos=random.choice(empty_spots)))
+        self.player.x, self.player.y = self.map.start
+        self.player.angle = PLAYER_ANGLE
+        self.fireballs = []
+        self.cleared = False
+
+        # Leave the player some breathing room
+        spots = [(x + 0.5, y + 0.5) for x, y in self.map.open
+                 if math.hypot(x + 0.5 - self.player.x, y + 0.5 - self.player.y) > SPAWN_DISTANCE]
+        random.shuffle(spots)
+        pickups = ['health', 'ammo'] * (1 if self.wave % 2 else 2)
+        self.pickups = [Pickup(self, type=kind, pos=spots.pop()) for kind in pickups]
+        self.enemies = [self.new_enemy(i, spot) for i, spot in enumerate(spots[:4 + self.wave * 2])]
+
+    def new_enemy(self, i, spot):
+        if self.wave > 1 and i % 3 == 0:
+            return Stalker(self, pos=spot)
+        if self.wave > 2 and i % 4 == 1:
+            return Spitter(self, pos=spot)
+        return SpriteObject(self, pos=spot)
+
+    def play(self, name, source=None):
+        """Plays a sound. With a source, it comes from that side and gets quieter with distance."""
+        if source is None:
+            self.speaker.play(name)
+            return
+        dx, dy = source[0] - self.player.x, source[1] - self.player.y
+        pan = math.sin(math.atan2(dy, dx) - self.player.angle)
+        self.speaker.play(name, pan, 1 / (1 + math.hypot(dx, dy) * 0.35))
 
     def update(self):
         self.player.update()
         for enemy in self.enemies:
             enemy.update()
-        for pickup in self.pickups:
-            pickup.update()
-        self.delta_time = self.clock.tick(FPS)
-        pygame.display.set_caption(f'{self.clock.get_fps():.1f}')
+        self.separate()
+        if not self.player.game_over:
+            for thing in self.fireballs + self.pickups:
+                thing.update()
+        self.fireballs = [f for f in self.fireballs if f.alive]
+        self.delta_time = min(self.clock.tick(FPS), MAX_FRAME_MS)
+
+    def separate(self):
+        """Nudges enemies apart, so they don't walk inside each other."""
+        alive = [e for e in self.enemies if e.alive]
+        for i, a in enumerate(alive):
+            for b in alive[i + 1:]:
+                dx, dy = b.x - a.x or 0.01, b.y - a.y
+                gap = math.hypot(dx, dy)
+                if gap < 0.55:
+                    push = (0.55 - gap) * 0.003 * self.delta_time / gap
+                    a.walk(-dx * push, -dy * push)
+                    b.walk(dx * push, dy * push)
+
+    def fire(self):
+        """Sends each pellet into the nearest enemy in its path."""
+        near = sorted(self.enemies, key=lambda e: e.dist)
+        hits = {}
+        for pellet in self.player.current_weapon.pellets:
+            enemy = next((e for e in near if e.check_hit(pellet)), None)
+            if enemy:
+                hits[enemy] = hits.get(enemy, 0) + 1
+        for enemy, damage in hits.items():
+            enemy.damage_indicators.append({'val': damage, 'timer': 500, 'y': 0})
+            self.play('hit' if enemy.alive else 'death', (enemy.x, enemy.y))
+        if self.player.kills > self.best:
+            self.best = self.player.kills
+            self.record = True
+            save_best(self.best)
+        if not self.cleared and not any(e.alive for e in self.enemies):
+            self.cleared = True
+            self.play('clear')
 
     def draw(self):
         # 1. Background
@@ -595,15 +840,13 @@ class Game:
         self.raycasting.ray_cast()
 
         # 3. Sprites (far to near for correct painter's-order blending)
-        objects = sorted(self.enemies + self.pickups, key=lambda e: e.dist, reverse=True)
+        objects = sorted(self.enemies + self.fireballs + self.pickups, key=lambda e: e.dist, reverse=True)
         for obj in objects:
             obj.draw()
 
         # 4. Hit detection — uses raycasting result from step 2 and screen_x from step 3
         if self.player.shot:
-            for enemy in sorted(self.enemies, key=lambda e: e.dist):
-                if enemy.check_hit():
-                    break
+            self.fire()
             self.player.shot = False
 
         # 5. Weapon
@@ -619,6 +862,9 @@ class Game:
             flash = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
             flash.fill((255, 0, 0, alpha))
             self.screen.blit(flash, (0, 0))
+            self._draw_hurt_marker()
+
+        self._draw_minimap()
 
         # 8. HUD bar
         pygame.draw.rect(self.screen, (10, 10, 10), (0, HEIGHT - 80, WIDTH, 80))
@@ -629,22 +875,58 @@ class Game:
 
         # Weapon and ammo share the right side, with the reload bar along the bottom edge
         if self.player.reloading:
-            bar_w = int(200 * self.player.reload_timer / self.player.reload_duration)
+            bar_w = int(200 * self.player.reload_timer / self.player.current_weapon.reload_duration)
             pygame.draw.rect(self.screen, (60, 60, 60), (WIDTH - 220, HEIGHT - 16, 200, 8))
             pygame.draw.rect(self.screen, 'yellow', (WIDTH - 220, HEIGHT - 16, bar_w, 8))
             self._draw_hud_text('RELOADING', 'yellow', 'right')
         else:
             ammo_col = 'red' if self.player.ammo == 0 else 'white'
-            self._draw_hud_text(f'{self.player.current_weapon.name}: {self.player.ammo}', ammo_col, 'right')
+            self._draw_hud_text(self._ammo_text(), ammo_col, 'right')
 
         # 9. Overlay messages
         alive = sum(1 for e in self.enemies if e.alive)
         if self.player.game_over:
-            self._draw_centered_message('GAME OVER', 'red', 'Press R to restart')
+            self._draw_centered_message('GAME OVER', 'red', 'Press R to restart', self._score_text())
         elif alive == 0:
             self._draw_centered_message(f'WAVE {self.wave} CLEAR!', 'lime', 'Press R for next wave')
 
         pygame.display.flip()
+
+    def _ammo_text(self):
+        weapon = self.player.current_weapon
+        spare = '' if weapon.spare == math.inf else f' + {weapon.spare}'
+        return f'{weapon.name}: {weapon.ammo}{spare}'
+
+    def _score_text(self):
+        return f'{self.player.kills} kills, your best yet' if self.record else f'{self.player.kills} kills. Best: {self.best}'
+
+    def _draw_hurt_marker(self):
+        """An arc around the crosshair, on the side the hit came from."""
+        middle = self.player.hurt_from - self.player.angle - math.pi / 2
+        radius = HEIGHT * 0.24
+        points = [(HALF_WIDTH + r * math.cos(middle + i / 10), HALF_HEIGHT + r * math.sin(middle + i / 10))
+                  for r, steps in ((radius, range(-4, 5)), (radius + 16, range(4, -5, -1))) for i in steps]
+        pygame.draw.polygon(self.screen, (255, 70, 40), points)
+
+    def _draw_minimap(self):
+        left, top = WIDTH - self.map.picture.get_width() - 16, 16
+        self.screen.blit(self.map.picture, (left, top))
+
+        def place(x, y):
+            return left + x * MINIMAP_CELL, top + y * MINIMAP_CELL
+
+        for pickup in self.pickups:
+            if pickup.alive:
+                pygame.draw.circle(self.screen, 'white' if pickup.type == 'health' else 'gold', place(pickup.x, pickup.y), 4)
+        # Enemies out of sight stay off the map, until only two are left to track down
+        alive = [e for e in self.enemies if e.alive]
+        for enemy in alive:
+            if len(alive) <= 2 or enemy.sees_player():
+                pygame.draw.circle(self.screen, (255, 90, 60), place(enemy.x, enemy.y), 5)
+        x, y = place(*self.player.pos)
+        arrow = [(x + r * math.cos(self.player.angle + a), y + r * math.sin(self.player.angle + a))
+                 for r, a in ((10, 0), (9, 2.4), (9, -2.4))]
+        pygame.draw.polygon(self.screen, (110, 231, 255), arrow)
 
     def _draw_hud_text(self, text, color, align):
         surf = self.hud_font.render(text, True, color)
@@ -657,7 +939,7 @@ class Game:
             rect.centerx = HALF_WIDTH
         self.screen.blit(surf, rect)
 
-    def _draw_centered_message(self, title, color, subtitle):
+    def _draw_centered_message(self, title, color, subtitle, note=None):
         dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
         dim.fill((0, 0, 0, 160))
         self.screen.blit(dim, (0, 0))
@@ -665,6 +947,9 @@ class Game:
         self.screen.blit(msg, (HALF_WIDTH - msg.get_width() // 2, HALF_HEIGHT - msg.get_height() // 2))
         sub = self.font.render(subtitle, True, 'white')
         self.screen.blit(sub, (HALF_WIDTH - sub.get_width() // 2, HALF_HEIGHT + 80))
+        if note:
+            line = self.hud_font.render(note, True, 'white')
+            self.screen.blit(line, (HALF_WIDTH - line.get_width() // 2, HALF_HEIGHT + 150))
 
     def check_events(self):
         for event in pygame.event.get():
@@ -681,21 +966,16 @@ class Game:
                         self.new_game()
                     elif all(not e.alive for e in self.enemies):
                         self.wave += 1
+                        self.map = Map(self, self.wave)
                         self.start_wave()
                     else:
                         self.player.start_reload()
                 if event.key in (pygame.K_1, pygame.K_2):
-                    self.player.weapon_index = event.key - pygame.K_1
+                    self.player.swap(event.key - pygame.K_1)
+                if event.key == pygame.K_m:
+                    self.speaker.muted = not self.speaker.muted
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                if not self.player.game_over and not self.player.current_weapon.reloading:
-                    if self.player.ammo > 0:
-                        self.player.shot = True
-                        self.player.ammo -= 1
-                        self.player.current_weapon.reloading = True
-                        self.player.current_weapon.frame_idx = 0
-                        self.player.current_weapon.anim_timer = 0
-                    elif not self.player.reloading:
-                        self.player.start_reload()
+                self.player.shoot()
 
     def run(self):
         while True:
